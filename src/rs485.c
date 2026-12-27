@@ -139,18 +139,31 @@ void rs485_process(void)
 
 void USART2_IRQHandler(void)
 {
-    if (__HAL_UART_GET_FLAG(&huart_rs485, UART_FLAG_RXNE)) {
-        uint8_t byte = (uint8_t)(huart_rs485.Instance->DR & 0xFF);
+    /* Snapshot SR once BEFORE reading DR: reading SR then DR clears
+     * RXNE, ORE, FE, NE and PE in hardware (RM0090), so checking SR
+     * after the RXNE DR read would silently miss simultaneous errors. */
+    uint32_t sr = huart_rs485.Instance->SR;
+
+    if ((sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) != 0U) {
+        /* Complete the SR->DR clear sequence so the IRQ does not re-fire
+         * continuously and starve SysTick / T1.5 / T3.5 timeouts. */
+        uint8_t byte = (uint8_t)(huart_rs485.Instance->DR & 0xFFU);
+
+        if ((sr & USART_SR_ORE) != 0U) {
+            modbus_diag_note_char_overrun();
+            if ((sr & USART_SR_RXNE) != 0U) {
+                rtu_framer_on_byte(&framer, byte);
+            }
+        } else {
+            /* FE/NE/PE: byte is corrupted — count error and discard it. */
+            modbus_diag_note_comm_error();
+            (void)byte;
+        }
+        return;
+    }
+
+    if ((sr & USART_SR_RXNE) != 0U) {
+        uint8_t byte = (uint8_t)(huart_rs485.Instance->DR & 0xFFU);
         rtu_framer_on_byte(&framer, byte);
     }
-
-    /* Clear overrun if any so RX keeps working; count it for FC 0x08/0x12 */
-    if (__HAL_UART_GET_FLAG(&huart_rs485, UART_FLAG_ORE)) {
-        modbus_diag_note_char_overrun();
-        volatile uint32_t tmp = huart_rs485.Instance->SR;
-        tmp = huart_rs485.Instance->DR;
-        (void)tmp;
-    }
-
-    HAL_UART_IRQHandler(&huart_rs485);
 }
